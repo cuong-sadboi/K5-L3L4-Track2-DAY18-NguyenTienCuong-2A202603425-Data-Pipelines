@@ -191,8 +191,54 @@ def consume_batch_with_sink(
         6. Return number of processed messages.
     """
     # TODO 4: Replace placeholder with at-least-once consumer loop.
-    _ = (broker, topic, group_id, sink, crash_after_n)
-    return 0
+    messages = broker.poll_ordered_by_lsn(topic, group_id)
+    processed = 0
+    max_offset_by_partition: Dict[int, int] = {}
+
+    for msg in messages:
+        # Track offsets for all polled records including tombstones so tombstone-only batches commit.
+        prev_max = max_offset_by_partition.get(msg.partition, -1)
+        if msg.offset > prev_max:
+            max_offset_by_partition[msg.partition] = msg.offset
+
+        if msg.value is not None:
+            op = msg.value["op"]
+            lsn = int(msg.value["lsn"])
+            if sink.mode == "merge":
+                if op in ("c", "u", "r"):
+                    after = msg.value["after"]
+                    sink.upsert_shipment(
+                        after["shipment_id"],
+                        after["depot_id"],
+                        int(after["cod_amount_vnd"]),
+                        after["status"],
+                        lsn,
+                    )
+                elif op == "d":
+                    before = msg.value.get("before") or {}
+                    shipment_id = before.get("shipment_id", msg.key)
+                    sink.delete_shipment(shipment_id, lsn)
+            elif sink.mode == "append":
+                if op in ("c", "u", "r"):
+                    after = msg.value["after"]
+                    sink.append_shipment(
+                        after["shipment_id"],
+                        after["depot_id"],
+                        int(after["cod_amount_vnd"]),
+                        after["status"],
+                        lsn,
+                    )
+
+        processed += 1
+        if crash_after_n is not None and processed == crash_after_n:
+            raise SimulatedCrashError(
+                f"Simulated crash after {processed} messages before offset commit"
+            )
+
+    for partition, max_offset in max_offset_by_partition.items():
+        broker.commit_offset(topic, group_id, partition, max_offset + 1)
+
+    return processed
 
 
 def run_crash_and_replay_proof(
@@ -224,23 +270,77 @@ def run_crash_and_replay_proof(
         - replay_extra_rows: int (append_count - append_baseline_count)
     """
     # TODO 5: Implement Golden Run vs. Merge Crash-Replay vs. Append Crash-Replay.
-    _ = (events_path, crash_after_n)
+    target_events = events_path if events_path is not None else (RAW_DATA_DIR / "logix_cod_events.jsonl")
+    events = [
+        json.loads(line)
+        for line in target_events.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    topic = "logix.public.cod_shipments"
+
+    def _run_workload(mode: str, group_id: str, crash_limit: Optional[int]) -> CodSinkTable:
+        broker = LocalKafkaBroker()
+        broker.create_topic(topic, num_partitions=6)
+        for evt in events:
+            broker.produce(topic=topic, key=evt["key"], value=evt["value"])
+        sink = CodSinkTable(mode=mode)
+        if crash_limit is None:
+            consume_batch_with_sink(broker, topic, group_id, sink, crash_after_n=None)
+        else:
+            try:
+                consume_batch_with_sink(broker, topic, group_id, sink, crash_after_n=crash_limit)
+            except SimulatedCrashError:
+                consume_batch_with_sink(broker, topic, group_id, sink, crash_after_n=None)
+        return sink
+
+    golden_sink = _run_workload("merge", "golden-grp", None)
+    merge_sink = _run_workload("merge", "merge-replay-grp", crash_after_n)
+    append_base_sink = _run_workload("append", "append-base-grp", None)
+    append_replay_sink = _run_workload("append", "append-replay-grp", crash_after_n)
+
+    golden_count = golden_sink.row_count()
+    golden_total_cod_vnd = golden_sink.total_cod_vnd()
+    golden_sha256 = golden_sink.sha256_checksum()
+
+    merge_count = merge_sink.row_count()
+    merge_total_cod_vnd = merge_sink.total_cod_vnd()
+    merge_sha256 = merge_sink.sha256_checksum()
+
+    append_baseline_count = append_base_sink.row_count()
+    append_baseline_total_cod_vnd = append_base_sink.total_cod_vnd()
+    append_baseline_sha256 = append_base_sink.sha256_checksum()
+
+    append_count = append_replay_sink.row_count()
+    append_total_cod_vnd = append_replay_sink.total_cod_vnd()
+    append_sha256 = append_replay_sink.sha256_checksum()
+
+    merge_matches_golden = (
+        merge_count == golden_count
+        and merge_total_cod_vnd == golden_total_cod_vnd
+        and merge_sha256 == golden_sha256
+    )
+    append_corrupted = (
+        append_sha256 != golden_sha256
+        or append_count != golden_count
+        or append_total_cod_vnd != golden_total_cod_vnd
+    )
+
     return {
-        "golden_count": 0,
-        "golden_total_cod_vnd": 0,
-        "golden_sha256": "",
-        "merge_count": 0,
-        "merge_total_cod_vnd": 0,
-        "merge_sha256": "",
-        "merge_matches_golden": False,
-        "append_count": 0,
-        "append_total_cod_vnd": 0,
-        "append_sha256": "",
-        "append_corrupted": False,
-        "append_baseline_count": 0,
-        "append_baseline_total_cod_vnd": 0,
-        "append_baseline_sha256": "",
-        "replay_extra_rows": 0,
+        "golden_count": golden_count,
+        "golden_total_cod_vnd": golden_total_cod_vnd,
+        "golden_sha256": golden_sha256,
+        "merge_count": merge_count,
+        "merge_total_cod_vnd": merge_total_cod_vnd,
+        "merge_sha256": merge_sha256,
+        "merge_matches_golden": merge_matches_golden,
+        "append_count": append_count,
+        "append_total_cod_vnd": append_total_cod_vnd,
+        "append_sha256": append_sha256,
+        "append_corrupted": append_corrupted,
+        "append_baseline_count": append_baseline_count,
+        "append_baseline_total_cod_vnd": append_baseline_total_cod_vnd,
+        "append_baseline_sha256": append_baseline_sha256,
+        "replay_extra_rows": append_count - append_baseline_count,
     }
 
 
